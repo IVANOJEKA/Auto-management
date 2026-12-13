@@ -564,6 +564,51 @@ function InventoryProductsContent() {
     });
 
     const [newBrandName, setNewBrandName] = useState('');
+    const [brandSearch, setBrandSearch] = useState('');
+    const [brandViewMode, setBrandViewMode] = useState<'table' | 'grid'>('table');
+    const [brandFilterMode, setBrandFilterMode] = useState<'all' | 'stocked' | 'empty'>('all');
+    const [brandSortBy, setBrandSortBy] = useState<'name' | 'products' | 'value'>('name');
+    const [editingBrand, setEditingBrand] = useState<string | null>(null);
+    const [renameBrandValue, setRenameBrandValue] = useState('');
+    const [deleteBrandTarget, setDeleteBrandTarget] = useState<string | null>(null);
+
+    const handleAddBrand = () => {
+        const trimmed = newBrandName.trim();
+        if (!trimmed) return;
+        if (brands.some(b => b.toLowerCase() === trimmed.toLowerCase())) {
+            showToast(`Brand "${trimmed}" already exists`, 'warning');
+            return;
+        }
+        setBrands(prev => [...prev, trimmed]);
+        showToast(`Brand "${trimmed}" added`, 'success');
+        setNewBrandName('');
+    };
+
+    const handleRenameBrand = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!editingBrand) return;
+        const trimmed = renameBrandValue.trim();
+        if (!trimmed) return;
+        if (trimmed !== editingBrand && brands.some(b => b.toLowerCase() === trimmed.toLowerCase())) {
+            showToast(`Brand "${trimmed}" already exists`, 'warning');
+            return;
+        }
+        setBrands(prev => prev.map(b => (b === editingBrand ? trimmed : b)));
+        const affected = partsInventory.filter(p => p.brand === editingBrand);
+        for (const p of affected) {
+            await editPartItem(p.id, { brand: trimmed });
+        }
+        showToast(`Brand renamed to "${trimmed}"`, 'success');
+        setEditingBrand(null);
+        setRenameBrandValue('');
+    };
+
+    const handleConfirmDeleteBrand = () => {
+        if (!deleteBrandTarget) return;
+        setBrands(prev => prev.filter(x => x !== deleteBrandTarget));
+        showToast(`Brand "${deleteBrandTarget}" removed`, 'info');
+        setDeleteBrandTarget(null);
+    };
     const [newUnitName, setNewUnitName] = useState('');
     const [newUnitShort, setNewUnitShort] = useState('');
     const [newVariationName, setNewVariationName] = useState('');
@@ -2168,61 +2213,316 @@ function InventoryProductsContent() {
                 )}
 
                 {/* ── TAB 7: BRANDS ── */}
-                {activeTab === 'brands' && (
-                    <div className="glass-panel" style={{ overflow: 'hidden', padding: '1.5rem', display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-                        <div>
-                            <h3 style={{ fontSize: '1.05rem', margin: 0, fontWeight: 700 }}>Parts Manufacturers &amp; Brands</h3>
-                            <p style={{ color: 'var(--text-muted)', fontSize: '0.78rem', margin: '0.2rem 0 0' }}>OEM and aftermarket brands stocked in your shop</p>
-                        </div>
+                {activeTab === 'brands' && (() => {
+                    const brandRows = brands
+                        .map(b => {
+                            const matched = partsInventory.filter(p => p.brand === b);
+                            const productCount = matched.length;
+                            const totalUnits = matched.reduce((sum, p) => sum + (p.stockQuantity || 0), 0);
+                            const stockValue = matched.reduce((sum, p) => sum + ((p.cost || 0) * (p.stockQuantity || 0)), 0);
+                            return { name: b, productCount, totalUnits, stockValue };
+                        })
+                        .filter(row => {
+                            const matchesSearch = !brandSearch.trim() || row.name.toLowerCase().includes(brandSearch.trim().toLowerCase());
+                            const matchesFilter =
+                                brandFilterMode === 'all' ? true :
+                                brandFilterMode === 'stocked' ? row.productCount > 0 :
+                                row.productCount === 0;
+                            return matchesSearch && matchesFilter;
+                        })
+                        .sort((a, b) => {
+                            if (brandSortBy === 'products') return b.productCount - a.productCount || a.name.localeCompare(b.name);
+                            if (brandSortBy === 'value') return b.stockValue - a.stockValue || a.name.localeCompare(b.name);
+                            return a.name.localeCompare(b.name);
+                        });
 
-                        <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
-                            <input 
-                                value={newBrandName}
-                                onChange={e => setNewBrandName(e.target.value)}
-                                placeholder="Add brand name (e.g. Delphi, NGK, KYB)..."
-                                style={{ ...inputStyle, width: '320px' }}
-                            />
-                            <button 
-                                className="btn-primary"
-                                onClick={() => {
-                                    if (!newBrandName.trim()) return;
-                                    if (brands.includes(newBrandName.trim())) {
-                                        showToast('Brand already exists', 'warning');
-                                        return;
-                                    }
-                                    setBrands(prev => [...prev, newBrandName.trim()]);
-                                    showToast(`Brand "${newBrandName.trim()}" added`, 'success');
-                                    setNewBrandName('');
-                                }}
-                            >
-                                + Add Brand
-                            </button>
-                        </div>
+                    return (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+                            {/* Header & View Controls */}
+                            <div className="glass-panel" style={{ padding: '1.25rem 1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
+                                <div>
+                                    <h3 style={{ fontSize: '1.15rem', margin: 0, fontWeight: 800, letterSpacing: '-0.01em' }}>Parts Manufacturers &amp; Brands</h3>
+                                    <p style={{ color: 'var(--text-muted)', fontSize: '0.8rem', margin: '0.25rem 0 0' }}>OEM and aftermarket brands stocked in your shop</p>
+                                </div>
 
-                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '0.75rem' }}>
-                            {brands.map(b => {
-                                const count = partsInventory.filter(p => p.brand === b).length;
-                                return (
-                                    <div key={b} style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '0.85rem 1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                        <div>
-                                            <div style={{ fontWeight: 600, fontSize: '0.88rem' }}>{b}</div>
-                                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{count} product(s)</div>
-                                        </div>
-                                        <button 
-                                            onClick={() => {
-                                                setBrands(prev => prev.filter(x => x !== b));
-                                                showToast(`Brand "${b}" removed`, 'info');
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                                    <div style={{ display: 'flex', background: 'rgba(255,255,255,0.05)', borderRadius: '8px', padding: '0.2rem', border: '1px solid var(--border-color)' }}>
+                                        <button
+                                            type="button"
+                                            onClick={() => setBrandViewMode('table')}
+                                            style={{
+                                                border: 'none', borderRadius: '6px', padding: '0.35rem 0.75rem',
+                                                fontSize: '0.78rem', fontWeight: 600, cursor: 'pointer',
+                                                background: brandViewMode === 'table' ? 'var(--primary)' : 'transparent',
+                                                color: brandViewMode === 'table' ? 'white' : 'var(--text-muted)',
+                                                transition: 'all 0.15s ease'
                                             }}
-                                            style={{ background: 'none', border: 'none', color: 'var(--danger)', cursor: 'pointer', fontSize: '0.85rem' }}
                                         >
-                                            ✕
+                                            Table
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => setBrandViewMode('grid')}
+                                            style={{
+                                                border: 'none', borderRadius: '6px', padding: '0.35rem 0.75rem',
+                                                fontSize: '0.78rem', fontWeight: 600, cursor: 'pointer',
+                                                background: brandViewMode === 'grid' ? 'var(--primary)' : 'transparent',
+                                                color: brandViewMode === 'grid' ? 'white' : 'var(--text-muted)',
+                                                transition: 'all 0.15s ease'
+                                            }}
+                                        >
+                                            Grid
                                         </button>
                                     </div>
-                                );
-                            })}
+
+                                    <button
+                                        type="button"
+                                        className="btn-outline"
+                                        style={{ padding: '0.45rem 0.9rem', fontSize: '0.8rem' }}
+                                        onClick={() => exportToCSV(
+                                            brandRows.map(r => ({ Brand: r.name, Products: r.productCount, 'Units in Stock': r.totalUnits, 'Stock Value (Cost)': r.stockValue })),
+                                            'parts_brands.csv'
+                                        )}
+                                    >
+                                        Export CSV
+                                    </button>
+                                </div>
+                            </div>
+
+                            {/* Quick Add & Filter Toolbar */}
+                            <div className="glass-panel" style={{ padding: '1.1rem 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+                                <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                                    <input
+                                        type="text"
+                                        value={newBrandName}
+                                        onChange={e => setNewBrandName(e.target.value)}
+                                        onKeyDown={e => {
+                                            if (e.key === 'Enter') {
+                                                e.preventDefault();
+                                                handleAddBrand();
+                                            }
+                                        }}
+                                        placeholder="Add brand name (e.g. Delphi, NGK, KYB)..."
+                                        style={{ ...inputStyle, flex: '1 1 260px', height: '38px', fontSize: '0.85rem' }}
+                                    />
+                                    <button
+                                        type="button"
+                                        className="btn-primary"
+                                        style={{ height: '38px', padding: '0 1.25rem', fontSize: '0.85rem', whiteSpace: 'nowrap' }}
+                                        onClick={handleAddBrand}
+                                    >
+                                        + Add Brand
+                                    </button>
+                                </div>
+
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', paddingTop: '0.85rem', borderTop: '1px solid var(--border-color)' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flex: '1 1 240px', maxWidth: '380px' }}>
+                                        <input
+                                            type="text"
+                                            value={brandSearch}
+                                            onChange={e => setBrandSearch(e.target.value)}
+                                            placeholder="Search brands..."
+                                            style={{ ...inputStyle, height: '34px', fontSize: '0.82rem', width: '100%' }}
+                                        />
+                                        {brandSearch && (
+                                            <button
+                                                type="button"
+                                                className="btn-outline"
+                                                style={{ height: '34px', padding: '0 0.7rem', fontSize: '0.75rem' }}
+                                                onClick={() => setBrandSearch('')}
+                                            >
+                                                Clear
+                                            </button>
+                                        )}
+                                    </div>
+
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                                        <select
+                                            value={brandFilterMode}
+                                            onChange={e => setBrandFilterMode(e.target.value as 'all' | 'stocked' | 'empty')}
+                                            style={{ ...inputStyle, height: '34px', fontSize: '0.8rem', padding: '0 0.65rem', width: 'auto' }}
+                                        >
+                                            <option value="all">All Brands ({brands.length})</option>
+                                            <option value="stocked">With Products</option>
+                                            <option value="empty">Unused (0 products)</option>
+                                        </select>
+
+                                        <select
+                                            value={brandSortBy}
+                                            onChange={e => setBrandSortBy(e.target.value as 'name' | 'products' | 'value')}
+                                            style={{ ...inputStyle, height: '34px', fontSize: '0.8rem', padding: '0 0.65rem', width: 'auto' }}
+                                        >
+                                            <option value="name">Sort: Name (A–Z)</option>
+                                            <option value="products">Sort: Most Products</option>
+                                            <option value="value">Sort: Stock Value</option>
+                                        </select>
+
+                                        <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                                            {brandRows.length} of {brands.length}
+                                        </span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Empty State */}
+                            {brandRows.length === 0 ? (
+                                <div className="glass-panel" style={{ padding: '3rem 1.5rem', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.65rem' }}>
+                                    <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 700 }}>No Brands Found</h4>
+                                    <p style={{ color: 'var(--text-muted)', fontSize: '0.84rem', margin: 0 }}>
+                                        {brandSearch || brandFilterMode !== 'all'
+                                            ? 'No brands match your current search or filter.'
+                                            : 'Add your first parts brand above to get started.'}
+                                    </p>
+                                    {(brandSearch || brandFilterMode !== 'all') && (
+                                        <button
+                                            type="button"
+                                            className="btn-outline"
+                                            style={{ marginTop: '0.35rem', padding: '0.4rem 0.9rem', fontSize: '0.8rem' }}
+                                            onClick={() => { setBrandSearch(''); setBrandFilterMode('all'); }}
+                                        >
+                                            Reset Filters
+                                        </button>
+                                    )}
+                                </div>
+                            ) : brandViewMode === 'table' ? (
+                                <div className="glass-panel" style={{ overflow: 'hidden' }}>
+                                    <div className="table-responsive">
+                                        <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+                                            <thead>
+                                                <tr style={{ borderBottom: '1px solid var(--border-color)', background: 'rgba(255,255,255,0.02)' }}>
+                                                    <th style={thStyle}>Brand Name</th>
+                                                    <th style={thStyle}>Products</th>
+                                                    <th style={thStyle}>Units in Stock</th>
+                                                    <th style={{ ...thStyle, textAlign: 'right' }}>Stock Value (Cost)</th>
+                                                    <th style={{ ...thStyle, textAlign: 'right' }}>Actions</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {brandRows.map((row, idx) => (
+                                                    <tr key={row.name} style={{ borderBottom: idx === brandRows.length - 1 ? 'none' : '1px solid var(--border-color)' }}>
+                                                        <td style={{ ...tdStyle, fontWeight: 600 }}>{row.name}</td>
+                                                        <td style={tdStyle}>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => { setBrandFilter(row.name); setActiveTab('list_products'); }}
+                                                                title="View products for this brand"
+                                                                style={{
+                                                                    background: 'rgba(255,255,255,0.04)', border: '1px solid var(--border-color)',
+                                                                    borderRadius: '6px', padding: '0.2rem 0.6rem', fontSize: '0.78rem',
+                                                                    fontWeight: 600, color: row.productCount > 0 ? 'var(--primary)' : 'var(--text-muted)',
+                                                                    cursor: 'pointer'
+                                                                }}
+                                                            >
+                                                                {row.productCount} product{row.productCount === 1 ? '' : 's'}
+                                                            </button>
+                                                        </td>
+                                                        <td style={{ ...tdStyle, color: row.totalUnits > 0 ? 'inherit' : 'var(--text-muted)' }}>
+                                                            {row.totalUnits}
+                                                        </td>
+                                                        <td style={{ ...tdStyle, textAlign: 'right', fontWeight: 600, color: row.stockValue > 0 ? 'inherit' : 'var(--text-muted)' }}>
+                                                            {fmt(row.stockValue)}
+                                                        </td>
+                                                        <td style={{ ...tdStyle, textAlign: 'right' }}>
+                                                            <div style={{ display: 'inline-flex', gap: '0.4rem' }}>
+                                                                <button
+                                                                    type="button"
+                                                                    className="btn-outline"
+                                                                    style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }}
+                                                                    onClick={() => { setBrandFilter(row.name); setActiveTab('list_products'); }}
+                                                                >
+                                                                    View
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    className="btn-outline"
+                                                                    style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem' }}
+                                                                    onClick={() => { setEditingBrand(row.name); setRenameBrandValue(row.name); }}
+                                                                >
+                                                                    Rename
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setDeleteBrandTarget(row.name)}
+                                                                    style={{
+                                                                        background: 'none', border: '1px solid rgba(239,68,68,0.3)',
+                                                                        borderRadius: '6px', padding: '0.25rem 0.6rem',
+                                                                        color: 'var(--danger)', cursor: 'pointer', fontSize: '0.75rem', fontWeight: 600
+                                                                    }}
+                                                                >
+                                                                    Remove
+                                                                </button>
+                                                            </div>
+                                                        </td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            ) : (
+                                <div className="glass-panel" style={{ padding: '1.25rem' }}>
+                                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))', gap: '0.85rem' }}>
+                                        {brandRows.map(row => (
+                                            <div
+                                                key={row.name}
+                                                style={{
+                                                    background: 'rgba(255,255,255,0.02)',
+                                                    border: '1px solid var(--border-color)',
+                                                    borderRadius: '8px',
+                                                    padding: '1rem',
+                                                    display: 'flex',
+                                                    flexDirection: 'column',
+                                                    gap: '0.75rem'
+                                                }}
+                                            >
+                                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
+                                                    <div>
+                                                        <div style={{ fontWeight: 700, fontSize: '0.95rem' }}>{row.name}</div>
+                                                        <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+                                                            {row.productCount} product{row.productCount === 1 ? '' : 's'} · {row.totalUnits} units
+                                                        </div>
+                                                    </div>
+                                                    <span style={{ fontSize: '0.76rem', fontWeight: 600, color: row.stockValue > 0 ? 'inherit' : 'var(--text-muted)' }}>
+                                                        {fmt(row.stockValue)}
+                                                    </span>
+                                                </div>
+
+                                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '0.6rem', borderTop: '1px solid var(--border-color)' }}>
+                                                    <div style={{ display: 'flex', gap: '0.4rem' }}>
+                                                        <button
+                                                            type="button"
+                                                            className="btn-outline"
+                                                            style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                                                            onClick={() => { setBrandFilter(row.name); setActiveTab('list_products'); }}
+                                                        >
+                                                            View
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            className="btn-outline"
+                                                            style={{ padding: '0.2rem 0.55rem', fontSize: '0.72rem' }}
+                                                            onClick={() => { setEditingBrand(row.name); setRenameBrandValue(row.name); }}
+                                                        >
+                                                            Rename
+                                                        </button>
+                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setDeleteBrandTarget(row.name)}
+                                                        title="Remove brand"
+                                                        style={{ background: 'none', border: 'none', color: 'var(--danger)', cursor: 'pointer', fontSize: '0.82rem', padding: '0.2rem 0.4rem' }}
+                                                    >
+                                                        ✕
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
                         </div>
-                    </div>
-                )}
+                    );
+                })()}
 
                 {/* ── TAB 8: UNITS ── */}
                 {activeTab === 'units' && (
@@ -3306,6 +3606,86 @@ function InventoryProductsContent() {
                                 </>
                             );
                         })()}
+                    </div>
+                </Modal>
+            )}
+
+            {/* Modal: Rename Brand */}
+            {editingBrand && (
+                <Modal title="Rename Brand" onClose={() => { setEditingBrand(null); setRenameBrandValue(''); }}>
+                    <form onSubmit={handleRenameBrand} style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
+                        <div>
+                            <label style={labelStyle}>Brand Name *</label>
+                            <input
+                                type="text"
+                                value={renameBrandValue}
+                                onChange={e => setRenameBrandValue(e.target.value)}
+                                placeholder="Enter brand name..."
+                                style={inputStyle}
+                                autoFocus
+                                required
+                            />
+                            <p style={{ margin: '0.4rem 0 0', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                                Any products currently assigned to &quot;{editingBrand}&quot; will be updated automatically.
+                            </p>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem' }}>
+                            <button
+                                type="button"
+                                className="btn-outline"
+                                onClick={() => { setEditingBrand(null); setRenameBrandValue(''); }}
+                            >
+                                Cancel
+                            </button>
+                            <button type="submit" className="btn-primary">
+                                Save Name
+                            </button>
+                        </div>
+                    </form>
+                </Modal>
+            )}
+
+            {/* Modal: Confirm Remove Brand */}
+            {deleteBrandTarget && (
+                <Modal title="Remove Brand" onClose={() => setDeleteBrandTarget(null)}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
+                        {(() => {
+                            const count = partsInventory.filter(p => p.brand === deleteBrandTarget).length;
+                            return count > 0 ? (
+                                <div style={{ padding: '0.85rem 1rem', background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.3)', borderRadius: '8px' }}>
+                                    <div style={{ fontWeight: 700, color: 'var(--danger)', fontSize: '0.9rem', marginBottom: '0.35rem' }}>
+                                        {count} product{count === 1 ? '' : 's'} assigned to &quot;{deleteBrandTarget}&quot;
+                                    </div>
+                                    <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                                        Removing this brand from the registry will not delete those products, but &quot;{deleteBrandTarget}&quot; will no longer appear in brand dropdowns.
+                                    </p>
+                                </div>
+                            ) : (
+                                <p style={{ margin: 0, fontSize: '0.88rem', color: 'var(--text-muted)' }}>
+                                    Are you sure you want to remove &quot;<strong>{deleteBrandTarget}</strong>&quot; from the brand registry?
+                                </p>
+                            );
+                        })()}
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem' }}>
+                            <button type="button" className="btn-outline" onClick={() => setDeleteBrandTarget(null)}>
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                onClick={handleConfirmDeleteBrand}
+                                style={{
+                                    background: 'var(--danger)',
+                                    color: 'white',
+                                    border: 'none',
+                                    borderRadius: 'var(--radius-sm)',
+                                    padding: '0.6rem 1.25rem',
+                                    fontWeight: 600,
+                                    cursor: 'pointer'
+                                }}
+                            >
+                                Remove Brand
+                            </button>
+                        </div>
                     </div>
                 </Modal>
             )}
