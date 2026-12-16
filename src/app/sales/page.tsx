@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useRef, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '../../context/AuthContext';
-import { useData, Deal, PartsSale, PartsSaleItem, PartItem, Shipment } from '../../context/DataContext';
+import { useData, Deal, PartsSale, PartsSaleItem, PartItem, Shipment, StockReturn, StockReturnReason } from '../../context/DataContext';
 import Sidebar from '../../components/Sidebar';
 import { BarChart } from '../../components/Charts';
 import { useCurrency } from '../../context/CurrencyContext';
@@ -34,18 +34,6 @@ export interface SellQuote {
     applyWHT?: boolean;
 }
 
-export interface SellReturn {
-    id: string;
-    date: string;
-    type: 'Parts POS Return' | 'Vehicle Sale Return';
-    reference: string;
-    client: string;
-    reason: string;
-    amount: number;
-    status: 'Pending' | 'Approved' | 'Rejected';
-    createdBy: string;
-}
-
 export interface DiscountRule {
     id: string;
     name: string;
@@ -62,11 +50,6 @@ const DEFAULT_QUOTES: SellQuote[] = [
     { id: 'QT-2026001', date: 'May 28, 2026', clientName: 'Robert K.', clientPhone: '+256 700 111 222', clientEmail: 'robert@example.com', vehicleLabel: '2024 BMW X5 M Competition', listPrice: 114000, discount: 4000, tradeInValue: 8000, fiProducts: 'Extended Warranty, Gap Insurance', validDays: 7, notes: 'Client requesting red color option.', status: 'Sent', createdBy: 'Alex T.' },
     { id: 'QT-2026002', date: 'May 30, 2026', clientName: 'Grace N.', clientPhone: '+256 711 333 444', clientEmail: 'grace@example.com', vehicleLabel: '2024 Lexus LX 600', listPrice: 120000, discount: 0, tradeInValue: 0, fiProducts: 'Paint Protection Film', validDays: 14, notes: '', status: 'Accepted', createdBy: 'Sarah M.' },
     { id: 'QT-2026003', date: 'May 15, 2026', clientName: 'Peter O.', clientPhone: '+256 722 555 666', clientEmail: 'peter@example.com', vehicleLabel: '2023 Porsche 911 Carrera S', listPrice: 135000, discount: 5000, tradeInValue: 12000, fiProducts: '', validDays: 7, notes: 'Expired — client went with competitor.', status: 'Expired', createdBy: 'Alex T.' },
-];
-
-const DEFAULT_RETURNS: SellReturn[] = [
-    { id: 'RET-001', date: 'Oct 12, 2026', type: 'Parts POS Return', reference: 'SALE-2026-0004', client: 'John Mukasa', reason: 'Incorrect brake pad sizing', amount: 180000, status: 'Approved', createdBy: 'Alex T.' },
-    { id: 'RET-002', date: 'Oct 14, 2026', type: 'Vehicle Sale Return', reference: 'D-803', client: 'James O.', reason: 'Trade-in valuation adjustment', amount: 2500000, status: 'Pending', createdBy: 'Sarah M.' },
 ];
 
 const DEFAULT_DISCOUNTS: DiscountRule[] = [
@@ -94,6 +77,7 @@ function SellDeskContent() {
     const { isAllowed } = usePageGuard('sales');
     const { 
         deals, vehicles, clients, partsInventory, partsSales, shipments,
+        stockReturns, returnPolicyDays, setReturnPolicyDays, addStockReturn, processStockReturn,
         closeDeal, addPartsSale, exportToCSV, addJournalEntry, selectedBranch, 
         logDocumentPrint, showToast 
     } = useData();
@@ -155,20 +139,12 @@ function SellDeskContent() {
         try { localStorage.setItem('dms_sell_quotes', JSON.stringify(quotes)); } catch {}
     }, [quotes]);
 
-    // ─── Returns Local State ─────────────────────────────────────────────────
-    const [returns, setReturns] = useState<SellReturn[]>(() => {
-        if (typeof window !== 'undefined') {
-            const saved = localStorage.getItem('dms_sell_returns');
-            if (saved) {
-                try { return JSON.parse(saved); } catch {}
-            }
-        }
-        return DEFAULT_RETURNS;
-    });
-
-    useEffect(() => {
-        try { localStorage.setItem('dms_sell_returns', JSON.stringify(returns)); } catch {}
-    }, [returns]);
+    // ─── Returns Filter & Refund Modal State ─────────────────────────────────
+    const [returnSearch, setReturnSearch] = useState('');
+    const [returnStatusFilter, setReturnStatusFilter] = useState<'All' | StockReturn['status']>('All');
+    const [returnPayFilter, setReturnPayFilter] = useState<'All' | 'Paid' | 'Unpaid'>('All');
+    const [refundTarget, setRefundTarget] = useState<StockReturn | null>(null);
+    const [refundMethodChoice, setRefundMethodChoice] = useState<NonNullable<StockReturn['refundMethod']>>('Cash');
 
     // ─── Discounts Local State ───────────────────────────────────────────────
     const [discounts, setDiscounts] = useState<DiscountRule[]>(() => {
@@ -204,8 +180,21 @@ function SellDeskContent() {
     });
 
     const [returnForm, setReturnForm] = useState({
-        type: 'Parts POS Return' as SellReturn['type'],
-        reference: '', client: '', reason: '', amount: ''
+        type: 'Parts POS Return' as StockReturn['type'],
+        saleId: '',
+        reference: '',
+        saleDate: new Date().toISOString().split('T')[0],
+        clientId: '',
+        client: '',
+        partId: '',
+        partName: '',
+        quantity: '1',
+        reason: 'Does Not Fit' as StockReturnReason,
+        reasonNotes: '',
+        paymentStatus: 'Paid' as 'Paid' | 'Unpaid',
+        refundMethod: 'Cash' as NonNullable<StockReturn['refundMethod']>,
+        amount: '',
+        restockItem: true
     });
 
     const [discountForm, setDiscountForm] = useState({
@@ -531,24 +520,82 @@ function SellDeskContent() {
     };
 
     // ─── Returns Handlers ────────────────────────────────────────────────────
-    const handleCreateReturn = (e: React.FormEvent) => {
+    const handleSelectPartSaleForReturn = (saleId: string) => {
+        if (!saleId) {
+            setReturnForm(prev => ({ ...prev, saleId: '', reference: '' }));
+            return;
+        }
+        const sale = partsSales.find(s => s.id === saleId || s.saleNumber === saleId);
+        if (!sale) return;
+        const firstItem = sale.items?.[0];
+        const matchedClient = clients.find(c =>
+            (sale.customerId && c.id === sale.customerId) ||
+            (sale.customerName && c.name.toLowerCase() === sale.customerName.toLowerCase())
+        );
+        const isUnpaid = sale.paymentMethod === 'Credit';
+        setReturnForm(prev => ({
+            ...prev,
+            saleId: sale.id,
+            reference: sale.saleNumber,
+            saleDate: sale.date ? new Date(sale.date).toISOString().split('T')[0] : prev.saleDate,
+            clientId: matchedClient?.id || sale.customerId || '',
+            client: matchedClient?.name || sale.customerName || 'Walk-in Customer',
+            partId: firstItem?.partId || '',
+            partName: firstItem?.name || '',
+            quantity: String(firstItem?.quantity || 1),
+            paymentStatus: isUnpaid ? 'Unpaid' : 'Paid',
+            refundMethod: isUnpaid ? 'Invoice Void (Unpaid)' : 'Cash',
+            amount: String(firstItem?.lineTotal || sale.total || 0),
+            restockItem: true
+        }));
+    };
+
+    const handleCreateReturn = async (e: React.FormEvent) => {
         e.preventDefault();
         const amt = parseFloat(returnForm.amount.replace(/[^0-9.-]+/g, '')) || 0;
-        const newRet: SellReturn = {
-            id: `RET-${Date.now().toString().slice(-4)}`,
-            date: new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
+        const qty = Math.max(1, parseInt(returnForm.quantity, 10) || 1);
+        const selectedPart = partsInventory.find(p => p.id === returnForm.partId);
+
+        const res = await addStockReturn({
             type: returnForm.type,
-            reference: returnForm.reference,
-            client: returnForm.client,
+            reference: returnForm.reference.trim() || 'MANUAL-RET',
+            saleDate: returnForm.saleDate,
+            agreedReturnDays: returnPolicyDays,
+            clientId: returnForm.clientId || undefined,
+            client: returnForm.client.trim() || 'Walk-in Customer',
+            partId: returnForm.partId || undefined,
+            partName: selectedPart?.name || returnForm.partName || undefined,
+            quantity: qty,
             reason: returnForm.reason,
+            reasonNotes: returnForm.reasonNotes.trim() || undefined,
+            paymentStatus: returnForm.paymentStatus,
+            refundMethod: returnForm.paymentStatus === 'Paid' ? returnForm.refundMethod : 'Invoice Void (Unpaid)',
             amount: amt,
+            restockItem: returnForm.restockItem,
             status: 'Pending',
-            createdBy: user.name || 'Staff'
-        };
-        setReturns(prev => [newRet, ...prev]);
+            createdBy: user.name || 'Staff',
+            branch: (selectedBranch !== 'All' ? selectedBranch : user.branch) as any
+        });
+
+        if (!res.ok) return;
         setShowAddReturnModal(false);
-        setReturnForm({ type: 'Parts POS Return', reference: '', client: '', reason: '', amount: '' });
-        showToast('Sell return recorded for review', 'success');
+        setReturnForm({
+            type: 'Parts POS Return',
+            saleId: '',
+            reference: '',
+            saleDate: new Date().toISOString().split('T')[0],
+            clientId: '',
+            client: '',
+            partId: '',
+            partName: '',
+            quantity: '1',
+            reason: 'Does Not Fit',
+            reasonNotes: '',
+            paymentStatus: 'Paid',
+            refundMethod: 'Cash',
+            amount: '',
+            restockItem: true
+        });
     };
 
     // ─── Discounts Handlers ──────────────────────────────────────────────────
@@ -750,7 +797,7 @@ function SellDeskContent() {
                         { id: 'pos', label: 'POS Terminal', badge: cart.length > 0 ? `${cart.length}` : undefined },
                         { id: 'drafts', label: 'List Drafts', count: pendingDeals.length },
                         { id: 'quotations', label: 'Quotations', count: quotes.length },
-                        { id: 'sell_return', label: 'Sell Returns', count: returns.length },
+                        { id: 'sell_return', label: 'Sell Returns', count: stockReturns.length },
                         { id: 'shipments', label: 'Shipments', count: branchShipments.length },
                         { id: 'discounts', label: 'Discounts', count: discounts.filter(d => d.active).length }
                     ].map(t => {
@@ -1424,96 +1471,242 @@ function SellDeskContent() {
                 )}
 
                 {/* ── TAB 6: SELL RETURNS ── */}
-                {activeTab === 'sell_return' && (
-                    <div className="glass-panel" style={{ overflow: 'hidden' }}>
-                        <div style={{ padding: '1.25rem 1.5rem', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <div>
-                                <h3 style={{ fontSize: '1.05rem', margin: 0, fontWeight: 700 }}>Customer Sell Returns &amp; Credit Notes</h3>
-                                <p style={{ color: 'var(--text-muted)', fontSize: '0.78rem', margin: '0.2rem 0 0' }}>Returned parts, refunded sales, credit notes, and warranty compensations</p>
+                {activeTab === 'sell_return' && (() => {
+                    const branchReturns = stockReturns.filter(r => selectedBranch === 'All' || !r.branch || r.branch === selectedBranch);
+                    const filteredReturns = branchReturns.filter(r => {
+                        const q = returnSearch.trim().toLowerCase();
+                        const matchesSearch = !q ||
+                            r.id.toLowerCase().includes(q) ||
+                            r.client.toLowerCase().includes(q) ||
+                            r.reference.toLowerCase().includes(q) ||
+                            (r.partName || '').toLowerCase().includes(q) ||
+                            r.reason.toLowerCase().includes(q);
+                        const matchesStatus = returnStatusFilter === 'All' || r.status === returnStatusFilter;
+                        const matchesPay = returnPayFilter === 'All' || r.paymentStatus === returnPayFilter;
+                        return matchesSearch && matchesStatus && matchesPay;
+                    });
+
+                    const pendingCount = branchReturns.filter(r => r.status === 'Pending').length;
+                    const restockedUnits = branchReturns.filter(r => r.restocked).reduce((s, r) => s + (r.quantity || 1), 0);
+                    const paidRefundsTotal = branchReturns
+                        .filter(r => r.paymentStatus === 'Paid' && (r.status === 'Refunded' || r.status === 'Approved'))
+                        .reduce((s, r) => s + (r.amount || 0), 0);
+                    const unpaidCreditsTotal = branchReturns
+                        .filter(r => r.paymentStatus === 'Unpaid' && r.status !== 'Rejected')
+                        .reduce((s, r) => s + (r.amount || 0), 0);
+
+                    return (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+                            {/* Policy & KPIs */}
+                            <div className="glass-panel" style={{ padding: '1.15rem 1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
+                                <div>
+                                    <h3 style={{ fontSize: '1.08rem', margin: 0, fontWeight: 700 }}>Customer Stock Returns &amp; Refunds</h3>
+                                    <p style={{ color: 'var(--text-muted)', fontSize: '0.78rem', margin: '0.2rem 0 0' }}>
+                                        Process returned spares (wrong match, fitment, pricing), restock inventory, and settle paid refunds or unpaid credit notes within the agreed period
+                                    </p>
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border-color)', borderRadius: '8px', padding: '0.35rem 0.7rem' }}>
+                                        <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>Agreed Return Window:</span>
+                                        <select
+                                            value={returnPolicyDays}
+                                            onChange={e => setReturnPolicyDays(Number(e.target.value))}
+                                            style={{ background: 'transparent', border: 'none', color: 'inherit', fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer', outline: 'none' }}
+                                        >
+                                            <option value={3}>3 Days</option>
+                                            <option value={7}>7 Days</option>
+                                            <option value={14}>14 Days</option>
+                                            <option value={30}>30 Days</option>
+                                        </select>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        className="btn-outline"
+                                        style={{ padding: '0.45rem 0.85rem', fontSize: '0.8rem' }}
+                                        onClick={() => exportToCSV(
+                                            filteredReturns.map(r => ({
+                                                ID: r.id, Date: r.date, Type: r.type, Reference: r.reference,
+                                                Customer: r.client, Item: r.partName || '—', Qty: r.quantity,
+                                                Reason: r.reason, Payment: r.paymentStatus, Amount: r.amount,
+                                                Status: r.status, Restocked: r.restocked ? 'Yes' : 'No'
+                                            })),
+                                            'stock_returns.csv'
+                                        )}
+                                    >
+                                        Export CSV
+                                    </button>
+                                    <button className="btn-primary" onClick={() => setShowAddReturnModal(true)}>+ Log Stock Return</button>
+                                </div>
                             </div>
-                            <button className="btn-primary" onClick={() => setShowAddReturnModal(true)}>+ Add Return Record</button>
-                        </div>
 
-                        <div className="table-responsive">
-                            <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
-                                <thead>
-                                    <tr style={{ background: 'rgba(255,255,255,0.02)', borderBottom: '1px solid var(--border-color)' }}>
-                                        <th style={thStyle}>Return ID</th>
-                                        <th style={thStyle}>Date</th>
-                                        <th style={thStyle}>Type</th>
-                                        <th style={thStyle}>Original Ref</th>
-                                        <th style={thStyle}>Customer</th>
-                                        <th style={thStyle}>Reason for Return</th>
-                                        <th style={thStyle}>Refund Amount</th>
-                                        <th style={thStyle}>Status</th>
-                                        <th style={{ ...thStyle, textAlign: 'right' }}>Actions</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {returns.map(ret => (
-                                        <tr key={ret.id} style={{ borderBottom: '1px solid var(--border-color)' }}>
-                                            <td style={{ ...tdStyle, fontFamily: 'monospace', fontWeight: 600, color: 'var(--danger)' }}>{ret.id}</td>
-                                            <td style={{ ...tdStyle, fontSize: '0.8rem', color: 'var(--text-muted)' }}>{ret.date}</td>
-                                            <td style={tdStyle}>
-                                                <span style={{ fontSize: '0.72rem', background: 'rgba(255,255,255,0.06)', padding: '0.2rem 0.5rem', borderRadius: '4px' }}>
-                                                    {ret.type}
-                                                </span>
-                                            </td>
-                                            <td style={{ ...tdStyle, fontFamily: 'monospace', fontSize: '0.8rem', color: 'var(--text-muted)' }}>{ret.reference}</td>
-                                            <td style={{ ...tdStyle, fontWeight: 600 }}>{ret.client}</td>
-                                            <td style={tdStyle}>{ret.reason}</td>
-                                            <td style={{ ...tdStyle, fontWeight: 700, color: 'var(--danger)' }}>{fmt(ret.amount)}</td>
-                                            <td style={tdStyle}>
-                                                <span className={`badge ${
-                                                    ret.status === 'Approved' ? 'badge-success' :
-                                                    ret.status === 'Rejected' ? 'badge-danger' : 'badge-warning'
-                                                }`} style={{ fontSize: '0.72rem' }}>
-                                                    {ret.status}
-                                                </span>
-                                            </td>
-                                            <td style={{ ...tdStyle, textAlign: 'right' }}>
-                                                {ret.status === 'Pending' ? (
-                                                    <div style={{ display: 'flex', gap: '0.35rem', justifyContent: 'flex-end' }}>
-                                                        <button 
-                                                            onClick={() => {
-                                                                setReturns(prev => prev.map(r => r.id === ret.id ? { ...r, status: 'Approved' } : r));
-                                                                showToast(`Return ${ret.id} approved`, 'success');
-                                                            }}
-                                                            className="btn-primary" 
-                                                            style={{ padding: '0.3rem 0.65rem', fontSize: '0.75rem' }}
-                                                        >
-                                                            Approve
-                                                        </button>
-                                                        <button 
-                                                            onClick={() => {
-                                                                setReturns(prev => prev.map(r => r.id === ret.id ? { ...r, status: 'Rejected' } : r));
-                                                                showToast(`Return ${ret.id} rejected`, 'warning');
-                                                            }}
-                                                            className="btn-outline" 
-                                                            style={{ padding: '0.3rem 0.65rem', fontSize: '0.75rem' }}
-                                                        >
-                                                            Reject
-                                                        </button>
-                                                    </div>
-                                                ) : (
-                                                    <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Completed</span>
-                                                )}
-                                            </td>
-                                        </tr>
-                                    ))}
+                            <div className="kpi-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '1rem' }}>
+                                <div className="card">
+                                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Total Returns</div>
+                                    <div style={{ fontSize: '1.5rem', fontWeight: 800, marginTop: '0.25rem' }}>{branchReturns.length}</div>
+                                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>{pendingCount} pending review</div>
+                                </div>
+                                <div className="card">
+                                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Units Restocked</div>
+                                    <div style={{ fontSize: '1.5rem', fontWeight: 800, marginTop: '0.25rem', color: 'var(--success)' }}>{restockedUnits}</div>
+                                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>Returned to parts inventory</div>
+                                </div>
+                                <div className="card">
+                                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Paid Refunds Issued</div>
+                                    <div style={{ fontSize: '1.5rem', fontWeight: 800, marginTop: '0.25rem', color: 'var(--danger)' }}>{fmt(paidRefundsTotal)}</div>
+                                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>Cash / Mobile Money / Credit</div>
+                                </div>
+                                <div className="card">
+                                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Unpaid Credit Notes</div>
+                                    <div style={{ fontSize: '1.5rem', fontWeight: 800, marginTop: '0.25rem', color: 'var(--warning)' }}>{fmt(unpaidCreditsTotal)}</div>
+                                    <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>Invoice / receivable reversals</div>
+                                </div>
+                            </div>
 
-                                    {returns.length === 0 && (
-                                        <tr>
-                                            <td colSpan={9} style={{ padding: '3rem', textAlign: 'center', color: 'var(--text-muted)' }}>
-                                                No customer sell returns logged.
-                                            </td>
-                                        </tr>
-                                    )}
-                                </tbody>
-                            </table>
+                            {/* Search & Filter Toolbar */}
+                            <div className="glass-panel" style={{ padding: '0.9rem 1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+                                <input
+                                    type="text"
+                                    value={returnSearch}
+                                    onChange={e => setReturnSearch(e.target.value)}
+                                    placeholder="Search by return ID, customer, part, or reference..."
+                                    style={{ ...inputStyle, height: '36px', fontSize: '0.82rem', flex: '1 1 240px', maxWidth: '380px' }}
+                                />
+                                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                                    <select
+                                        value={returnPayFilter}
+                                        onChange={e => setReturnPayFilter(e.target.value as 'All' | 'Paid' | 'Unpaid')}
+                                        style={{ ...inputStyle, height: '36px', fontSize: '0.8rem', width: 'auto', padding: '0 0.65rem' }}
+                                    >
+                                        <option value="All">All Payments</option>
+                                        <option value="Paid">Already Paid (Refund)</option>
+                                        <option value="Unpaid">Not Paid (Credit Note)</option>
+                                    </select>
+                                    <select
+                                        value={returnStatusFilter}
+                                        onChange={e => setReturnStatusFilter(e.target.value as 'All' | StockReturn['status'])}
+                                        style={{ ...inputStyle, height: '36px', fontSize: '0.8rem', width: 'auto', padding: '0 0.65rem' }}
+                                    >
+                                        <option value="All">All Statuses</option>
+                                        <option value="Pending">Pending</option>
+                                        <option value="Approved">Approved</option>
+                                        <option value="Refunded">Refunded</option>
+                                        <option value="Rejected">Rejected</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            {/* Table */}
+                            <div className="glass-panel" style={{ overflow: 'hidden' }}>
+                                <div className="table-responsive">
+                                    <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+                                        <thead>
+                                            <tr style={{ background: 'rgba(255,255,255,0.02)', borderBottom: '1px solid var(--border-color)' }}>
+                                                <th style={thStyle}>Return ID</th>
+                                                <th style={thStyle}>Date / Ref</th>
+                                                <th style={thStyle}>Customer</th>
+                                                <th style={thStyle}>Returned Item</th>
+                                                <th style={thStyle}>Reason</th>
+                                                <th style={thStyle}>Payment</th>
+                                                <th style={thStyle}>Amount</th>
+                                                <th style={thStyle}>Status</th>
+                                                <th style={{ ...thStyle, textAlign: 'right' }}>Actions</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {filteredReturns.map(ret => (
+                                                <tr key={ret.id} style={{ borderBottom: '1px solid var(--border-color)' }}>
+                                                    <td style={{ ...tdStyle, fontFamily: 'monospace', fontWeight: 600 }}>{ret.id}</td>
+                                                    <td style={tdStyle}>
+                                                        <div style={{ fontSize: '0.8rem' }}>{ret.date}</div>
+                                                        <div style={{ fontSize: '0.72rem', fontFamily: 'monospace', color: 'var(--text-muted)' }}>{ret.reference}</div>
+                                                    </td>
+                                                    <td style={{ ...tdStyle, fontWeight: 600 }}>{ret.client}</td>
+                                                    <td style={tdStyle}>
+                                                        <div style={{ fontSize: '0.84rem', fontWeight: 500 }}>{ret.partName || ret.type}</div>
+                                                        <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                                                            Qty: {ret.quantity || 1} {ret.restocked ? '• Restocked' : ret.restockItem ? '• Restock on approval' : '• Non-restockable'}
+                                                        </div>
+                                                    </td>
+                                                    <td style={tdStyle}>
+                                                        <div style={{ fontSize: '0.82rem' }}>{ret.reason}</div>
+                                                        {ret.reasonNotes && <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{ret.reasonNotes}</div>}
+                                                    </td>
+                                                    <td style={tdStyle}>
+                                                        <span className={`badge ${ret.paymentStatus === 'Paid' ? 'badge-info' : 'badge-warning'}`} style={{ fontSize: '0.7rem' }}>
+                                                            {ret.paymentStatus === 'Paid' ? 'Paid' : 'Unpaid'}
+                                                        </span>
+                                                    </td>
+                                                    <td style={{ ...tdStyle, fontWeight: 700, color: ret.paymentStatus === 'Paid' ? 'var(--danger)' : 'inherit' }}>
+                                                        {fmt(ret.amount)}
+                                                    </td>
+                                                    <td style={tdStyle}>
+                                                        <span className={`badge ${
+                                                            ret.status === 'Refunded' || ret.status === 'Approved' ? 'badge-success' :
+                                                            ret.status === 'Rejected' ? 'badge-danger' : 'badge-warning'
+                                                        }`} style={{ fontSize: '0.72rem' }}>
+                                                            {ret.status}
+                                                        </span>
+                                                        {ret.refundMethod && (ret.status === 'Refunded' || ret.status === 'Approved') && (
+                                                            <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', marginTop: '2px' }}>{ret.refundMethod}</div>
+                                                        )}
+                                                    </td>
+                                                    <td style={{ ...tdStyle, textAlign: 'right' }}>
+                                                        {ret.status === 'Pending' ? (
+                                                            <div style={{ display: 'flex', gap: '0.35rem', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                                                                {ret.paymentStatus === 'Paid' ? (
+                                                                    <button
+                                                                        type="button"
+                                                                        className="btn-primary"
+                                                                        style={{ padding: '0.3rem 0.65rem', fontSize: '0.74rem' }}
+                                                                        onClick={() => {
+                                                                            setRefundTarget(ret);
+                                                                            setRefundMethodChoice(ret.refundMethod || 'Cash');
+                                                                        }}
+                                                                    >
+                                                                        Approve &amp; Refund
+                                                                    </button>
+                                                                ) : (
+                                                                    <button
+                                                                        type="button"
+                                                                        className="btn-primary"
+                                                                        style={{ padding: '0.3rem 0.65rem', fontSize: '0.74rem' }}
+                                                                        onClick={() => processStockReturn(ret.id, 'Refund', 'Invoice Void (Unpaid)')}
+                                                                    >
+                                                                        Approve Credit Note
+                                                                    </button>
+                                                                )}
+                                                                <button
+                                                                    type="button"
+                                                                    className="btn-outline"
+                                                                    style={{ padding: '0.3rem 0.65rem', fontSize: '0.74rem' }}
+                                                                    onClick={() => processStockReturn(ret.id, 'Reject')}
+                                                                >
+                                                                    Reject
+                                                                </button>
+                                                            </div>
+                                                        ) : (
+                                                            <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                                                                {ret.status === 'Refunded' ? 'Settled' : ret.status}
+                                                            </span>
+                                                        )}
+                                                    </td>
+                                                </tr>
+                                            ))}
+
+                                            {filteredReturns.length === 0 && (
+                                                <tr>
+                                                    <td colSpan={9} style={{ padding: '3rem', textAlign: 'center', color: 'var(--text-muted)' }}>
+                                                        No stock returns match your current filter.
+                                                    </td>
+                                                </tr>
+                                            )}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
                         </div>
-                    </div>
-                )}
+                    );
+                })()}
 
                 {/* ── TAB 7: SHIPMENTS ── */}
                 {activeTab === 'shipments' && (
@@ -2029,28 +2222,306 @@ function SellDeskContent() {
             )}
 
             {/* Modal: Add Sell Return */}
-            {showAddReturnModal && (
-                <Modal title="Record Customer Return / Credit Note" onClose={() => setShowAddReturnModal(false)}>
-                    <form onSubmit={handleCreateReturn} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+            {showAddReturnModal && (() => {
+                const saleDt = returnForm.saleDate ? new Date(returnForm.saleDate) : null;
+                const daysElapsed = saleDt && !isNaN(saleDt.getTime())
+                    ? Math.max(0, Math.floor((Date.now() - saleDt.getTime()) / 86400000))
+                    : 0;
+                const isExpired = daysElapsed > returnPolicyDays;
+
+                return (
+                    <Modal title="Log Customer Stock Return" onClose={() => setShowAddReturnModal(false)}>
+                        <form onSubmit={handleCreateReturn} style={{ display: 'flex', flexDirection: 'column', gap: '0.95rem' }}>
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                                <div>
+                                    <label style={labelStyle}>Return Category</label>
+                                    <select
+                                        value={returnForm.type}
+                                        onChange={e => setReturnForm({ ...returnForm, type: e.target.value as StockReturn['type'] })}
+                                        style={{ ...inputStyle, height: '40px' }}
+                                    >
+                                        <option value="Parts POS Return">Parts POS Return</option>
+                                        <option value="Vehicle Sale Return">Vehicle Sale Return</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label style={labelStyle}>Link Parts Sale (Optional)</label>
+                                    <select
+                                        value={returnForm.saleId}
+                                        onChange={e => handleSelectPartSaleForReturn(e.target.value)}
+                                        style={{ ...inputStyle, height: '40px' }}
+                                    >
+                                        <option value="">Manual / Custom Reference</option>
+                                        {partsSales.slice(0, 25).map(s => (
+                                            <option key={s.id} value={s.id}>
+                                                {s.saleNumber} — {s.customerName || 'Walk-in'} ({fmt(s.total)})
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                                <LabelInput
+                                    label="Original Reference (Sale # / Deal ID)"
+                                    value={returnForm.reference}
+                                    onChange={(v: string) => setReturnForm({ ...returnForm, reference: v })}
+                                    placeholder="e.g. SALE-2026-0004"
+                                    required
+                                />
+                                <div>
+                                    <label style={labelStyle}>Original Purchase Date</label>
+                                    <input
+                                        type="date"
+                                        value={returnForm.saleDate}
+                                        onChange={e => setReturnForm({ ...returnForm, saleDate: e.target.value })}
+                                        style={{ ...inputStyle, height: '40px' }}
+                                        required
+                                    />
+                                </div>
+                            </div>
+
+                            {/* Agreed Return Period Validation Banner */}
+                            <div style={{
+                                padding: '0.65rem 0.9rem',
+                                borderRadius: '8px',
+                                fontSize: '0.8rem',
+                                fontWeight: 600,
+                                background: isExpired ? 'rgba(239,68,68,0.12)' : 'rgba(16,185,129,0.1)',
+                                border: `1px solid ${isExpired ? 'rgba(239,68,68,0.35)' : 'rgba(16,185,129,0.3)'}`,
+                                color: isExpired ? 'var(--danger)' : 'var(--success)'
+                            }}>
+                                {isExpired
+                                    ? `Beyond agreed ${returnPolicyDays}-day return period (${daysElapsed} days elapsed) — return cannot be processed.`
+                                    : `Within agreed ${returnPolicyDays}-day return window (${daysElapsed} day${daysElapsed === 1 ? '' : 's'} elapsed).`}
+                            </div>
+
+                            {/* Customer Selection */}
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                                <div>
+                                    <label style={labelStyle}>Select Registered Customer</label>
+                                    <select
+                                        value={returnForm.clientId}
+                                        onChange={e => {
+                                            const cl = clients.find(c => c.id === e.target.value);
+                                            setReturnForm(prev => ({
+                                                ...prev,
+                                                clientId: e.target.value,
+                                                client: cl ? cl.name : prev.client
+                                            }));
+                                        }}
+                                        style={{ ...inputStyle, height: '40px' }}
+                                    >
+                                        <option value="">Walk-in / Type Name</option>
+                                        {clients.map(c => (
+                                            <option key={c.id} value={c.id}>{c.name} {c.phone ? `(${c.phone})` : ''}</option>
+                                        ))}
+                                    </select>
+                                </div>
+                                <LabelInput
+                                    label="Customer Name *"
+                                    value={returnForm.client}
+                                    onChange={(v: string) => setReturnForm({ ...returnForm, client: v })}
+                                    placeholder="Customer full name"
+                                    required
+                                />
+                            </div>
+
+                            {/* Part & Quantity */}
+                            {returnForm.type === 'Parts POS Return' && (
+                                <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '0.75rem' }}>
+                                    <div>
+                                        <label style={labelStyle}>Returned Spare Part</label>
+                                        <select
+                                            value={returnForm.partId}
+                                            onChange={e => {
+                                                const part = partsInventory.find(p => p.id === e.target.value);
+                                                const qty = Math.max(1, parseInt(returnForm.quantity, 10) || 1);
+                                                setReturnForm(prev => ({
+                                                    ...prev,
+                                                    partId: e.target.value,
+                                                    partName: part ? part.name : '',
+                                                    amount: part ? String(part.price * qty) : prev.amount
+                                                }));
+                                            }}
+                                            style={{ ...inputStyle, height: '40px' }}
+                                        >
+                                            <option value="">Select part from inventory...</option>
+                                            {partsInventory.map(p => (
+                                                <option key={p.id} value={p.id}>
+                                                    {p.name} ({p.partNumber}) — {fmt(p.price)}
+                                                </option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label style={labelStyle}>Qty Returned</label>
+                                        <input
+                                            type="number"
+                                            min={1}
+                                            value={returnForm.quantity}
+                                            onChange={e => {
+                                                const q = Math.max(1, parseInt(e.target.value, 10) || 1);
+                                                const part = partsInventory.find(p => p.id === returnForm.partId);
+                                                setReturnForm(prev => ({
+                                                    ...prev,
+                                                    quantity: e.target.value,
+                                                    amount: part ? String(part.price * q) : prev.amount
+                                                }));
+                                            }}
+                                            style={{ ...inputStyle, height: '40px' }}
+                                            required
+                                        />
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Reason */}
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                                <div>
+                                    <label style={labelStyle}>Return Reason *</label>
+                                    <select
+                                        value={returnForm.reason}
+                                        onChange={e => {
+                                            const r = e.target.value as StockReturnReason;
+                                            setReturnForm(prev => ({
+                                                ...prev,
+                                                reason: r,
+                                                restockItem: r !== 'Defective / Damaged'
+                                            }));
+                                        }}
+                                        style={{ ...inputStyle, height: '40px' }}
+                                    >
+                                        <option value="Does Not Fit">Does Not Fit</option>
+                                        <option value="Wrong Match">Wrong Match</option>
+                                        <option value="Too Expensive">Too Expensive</option>
+                                        <option value="Defective / Damaged">Defective / Damaged</option>
+                                        <option value="Cancelled / Changed Mind">Cancelled / Changed Mind</option>
+                                        <option value="Other">Other</option>
+                                    </select>
+                                </div>
+                                <LabelInput
+                                    label="Notes (Optional)"
+                                    value={returnForm.reasonNotes}
+                                    onChange={(v: string) => setReturnForm({ ...returnForm, reasonNotes: v })}
+                                    placeholder="Additional details..."
+                                />
+                            </div>
+
+                            {/* Payment Status & Refund Method */}
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '0.75rem' }}>
+                                <div>
+                                    <label style={labelStyle}>Payment Status *</label>
+                                    <select
+                                        value={returnForm.paymentStatus}
+                                        onChange={e => {
+                                            const ps = e.target.value as 'Paid' | 'Unpaid';
+                                            setReturnForm(prev => ({
+                                                ...prev,
+                                                paymentStatus: ps,
+                                                refundMethod: ps === 'Paid' ? 'Cash' : 'Invoice Void (Unpaid)'
+                                            }));
+                                        }}
+                                        style={{ ...inputStyle, height: '40px' }}
+                                    >
+                                        <option value="Paid">Already Paid (Refund)</option>
+                                        <option value="Unpaid">Not Paid (Credit Note)</option>
+                                    </select>
+                                </div>
+                                <div>
+                                    <label style={labelStyle}>Refund / Settlement</label>
+                                    <select
+                                        value={returnForm.refundMethod}
+                                        disabled={returnForm.paymentStatus === 'Unpaid'}
+                                        onChange={e => setReturnForm({ ...returnForm, refundMethod: e.target.value as NonNullable<StockReturn['refundMethod']> })}
+                                        style={{ ...inputStyle, height: '40px', opacity: returnForm.paymentStatus === 'Unpaid' ? 0.6 : 1 }}
+                                    >
+                                        {returnForm.paymentStatus === 'Paid' ? (
+                                            <>
+                                                <option value="Cash">Cash Refund</option>
+                                                <option value="Mobile Money">Mobile Money Refund</option>
+                                                <option value="Bank Transfer">Bank Transfer</option>
+                                                <option value="Store Credit">Store Credit</option>
+                                            </>
+                                        ) : (
+                                            <option value="Invoice Void (Unpaid)">Invoice Void (Unpaid)</option>
+                                        )}
+                                    </select>
+                                </div>
+                                <LabelInput
+                                    label="Return Value *"
+                                    value={returnForm.amount}
+                                    onChange={(v: string) => setReturnForm({ ...returnForm, amount: v })}
+                                    placeholder={fmt(100000)}
+                                    required
+                                />
+                            </div>
+
+                            {returnForm.type === 'Parts POS Return' && returnForm.partId && (
+                                <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.82rem', cursor: 'pointer' }}>
+                                    <input
+                                        type="checkbox"
+                                        checked={returnForm.restockItem}
+                                        onChange={e => setReturnForm({ ...returnForm, restockItem: e.target.checked })}
+                                    />
+                                    <span>Restock returned item back into parts inventory upon approval</span>
+                                </label>
+                            )}
+
+                            <button
+                                type="submit"
+                                className="btn-primary"
+                                disabled={isExpired}
+                                style={{ padding: '0.85rem', fontWeight: 700, opacity: isExpired ? 0.5 : 1, cursor: isExpired ? 'not-allowed' : 'pointer' }}
+                            >
+                                {isExpired ? 'Return Period Expired' : 'Submit Stock Return'}
+                            </button>
+                        </form>
+                    </Modal>
+                );
+            })()}
+
+            {/* Modal: Approve & Refund Paid Return */}
+            {refundTarget && (
+                <Modal title={`Settle Paid Return — ${refundTarget.id}`} onClose={() => setRefundTarget(null)}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                        <div style={{ padding: '0.85rem 1rem', background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border-color)', borderRadius: '8px', fontSize: '0.84rem', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                            <div><strong>Customer:</strong> {refundTarget.client}</div>
+                            <div><strong>Item:</strong> {refundTarget.partName || refundTarget.type} (Qty: {refundTarget.quantity || 1})</div>
+                            <div><strong>Reason:</strong> {refundTarget.reason}</div>
+                            <div><strong>Refund Amount:</strong> <span style={{ color: 'var(--danger)', fontWeight: 700 }}>{fmt(refundTarget.amount)}</span></div>
+                        </div>
+
                         <div>
-                            <label style={labelStyle}>Return Category</label>
-                            <select 
-                                value={returnForm.type} 
-                                onChange={e => setReturnForm({ ...returnForm, type: e.target.value as any })}
+                            <label style={labelStyle}>Select Refund Payout Method</label>
+                            <select
+                                value={refundMethodChoice}
+                                onChange={e => setRefundMethodChoice(e.target.value as NonNullable<StockReturn['refundMethod']>)}
                                 style={{ ...inputStyle, height: '42px' }}
                             >
-                                <option value="Parts POS Return">Parts POS Return</option>
-                                <option value="Vehicle Sale Return">Vehicle Sale Return</option>
+                                <option value="Cash">Cash</option>
+                                <option value="Mobile Money">Mobile Money</option>
+                                <option value="Bank Transfer">Bank Transfer</option>
+                                <option value="Store Credit">Store Credit</option>
                             </select>
                         </div>
-                        <LabelInput label="Original Reference (Sale # or Deal ID)" value={returnForm.reference} onChange={(v: string) => setReturnForm({ ...returnForm, reference: v })} placeholder="e.g. POS-2026-0004 or D-802" required />
-                        <LabelInput label="Client Name" value={returnForm.client} onChange={(v: string) => setReturnForm({ ...returnForm, client: v })} placeholder="Customer Name" required />
-                        <LabelInput label="Reason for Return" value={returnForm.reason} onChange={(v: string) => setReturnForm({ ...returnForm, reason: v })} placeholder="Defective component / cancelled booking" required />
-                        <LabelInput label="Refund Amount" value={returnForm.amount} onChange={(v: string) => setReturnForm({ ...returnForm, amount: v })} placeholder={fmt(100000)} required />
-                        <button type="submit" className="btn-primary" style={{ padding: '0.85rem', fontWeight: 700 }}>
-                            Submit Return Request
-                        </button>
-                    </form>
+
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.65rem' }}>
+                            <button type="button" className="btn-outline" onClick={() => setRefundTarget(null)}>
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                className="btn-primary"
+                                onClick={async () => {
+                                    await processStockReturn(refundTarget.id, 'Refund', refundMethodChoice);
+                                    setRefundTarget(null);
+                                }}
+                            >
+                                Confirm Refund{refundTarget.restockItem && refundTarget.partId ? ' & Restock' : ''}
+                            </button>
+                        </div>
+                    </div>
                 </Modal>
             )}
 

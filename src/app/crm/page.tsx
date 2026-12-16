@@ -12,8 +12,8 @@ import { usePageGuard } from '../../hooks/usePageGuard';
 export default function CRMPage() {
     const { user, isAuthenticated } = useAuth();
     const { isAllowed } = usePageGuard('crm');
-    const { leads, clients, deals, invoices, repairOrders, complianceRecords, addLead, updateLeadStatus, updateLeadNotes, convertLeadToClient, addClient, updateClient, exportToCSV, selectedBranch, showToast } = useData();
-    const { formatCurrency, formatUSDToStore } = useCurrency();
+    const { leads, clients, deals, invoices, repairOrders, complianceRecords, partsSales, stockReturns, addLead, updateLeadStatus, updateLeadNotes, convertLeadToClient, addClient, updateClient, exportToCSV, selectedBranch, showToast } = useData();
+    const { formatCurrency, formatUSDToStore, parseToLocal } = useCurrency();
     const router = useRouter();
 
     useEffect(() => {
@@ -21,8 +21,11 @@ export default function CRMPage() {
     }, [isAuthenticated, router]);
 
     const [clientSearch, setClientSearch] = useState('');
+    const [clientFilter, setClientFilter] = useState<'All' | 'Individual' | 'Company' | 'KYC Pending'>('All');
     const [showAddLeadModal, setShowAddLeadModal] = useState(false);
     const [showAddClientModal, setShowAddClientModal] = useState(false);
+    const [editingClient, setEditingClient] = useState<Client | null>(null);
+    const [editClientForm, setEditClientForm] = useState({ name: '', phone: '', email: '', address: '', idPassport: '', kyc: 'Pending' as Client['kyc'], clientType: 'Individual' as 'Individual' | 'Company', regNo: '', tinNo: '' });
     const [selectedClient, setSelectedClient] = useState<Client | null>(null);
     const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
     const [kycModal, setKycModal] = useState<Client | null>(null);
@@ -69,6 +72,42 @@ export default function CRMPage() {
         setKycNote('');
     };
 
+    const openEditClient = (c: Client) => {
+        setEditingClient(c);
+        setEditClientForm({
+            name: c.name || '',
+            phone: c.phone || '',
+            email: c.email || '',
+            address: c.address || '',
+            idPassport: c.idPassport || '',
+            kyc: c.kyc || 'Pending',
+            clientType: c.clientType || 'Individual',
+            regNo: c.regNo || '',
+            tinNo: c.tinNo || ''
+        });
+    };
+
+    const handleSaveEditClient = (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!editingClient || !editClientForm.name.trim()) return;
+        updateClient(editingClient.id, {
+            name: editClientForm.name.trim(),
+            phone: editClientForm.phone.trim(),
+            email: editClientForm.email.trim(),
+            address: editClientForm.address.trim(),
+            idPassport: editClientForm.idPassport.trim(),
+            kyc: editClientForm.kyc,
+            clientType: editClientForm.clientType,
+            regNo: editClientForm.regNo.trim(),
+            tinNo: editClientForm.tinNo.trim()
+        });
+        if (selectedClient && selectedClient.id === editingClient.id) {
+            setSelectedClient({ ...selectedClient, ...editClientForm, name: editClientForm.name.trim() });
+        }
+        setEditingClient(null);
+        showToast('Customer details updated', 'success');
+    };
+
     const branchLeads = leads.filter(l => selectedBranch === 'All' || l.branch === selectedBranch);
     const branchClients = clients.filter(c => selectedBranch === 'All' || c.branch === selectedBranch);
     const hotLeads = branchLeads.filter(l => l.status === 'Hot').length;
@@ -76,12 +115,21 @@ export default function CRMPage() {
     const pendingKYC = branchClients.filter(c => c.kyc === 'Pending').length;
     const conversionRate = branchClients.length > 0 ? ((branchClients.filter(c => c.purchases > 0).length / branchClients.length) * 100).toFixed(1) : '0.0';
 
-    const filteredClients = branchClients.filter(c =>
-        c.name.toLowerCase().includes(clientSearch.toLowerCase()) ||
-        c.email.toLowerCase().includes(clientSearch.toLowerCase()) ||
-        c.id.toLowerCase().includes(clientSearch.toLowerCase()) ||
-        c.phone?.toLowerCase().includes(clientSearch.toLowerCase())
-    );
+    const filteredClients = branchClients.filter(c => {
+        const q = clientSearch.toLowerCase();
+        const matchesQuery =
+            c.name.toLowerCase().includes(q) ||
+            c.email.toLowerCase().includes(q) ||
+            c.id.toLowerCase().includes(q) ||
+            c.phone?.toLowerCase().includes(q) ||
+            c.tinNo?.toLowerCase().includes(q) ||
+            c.idPassport?.toLowerCase().includes(q);
+        const matchesFilter =
+            clientFilter === 'All' ? true :
+            clientFilter === 'KYC Pending' ? c.kyc === 'Pending' :
+            (c.clientType || 'Individual') === clientFilter;
+        return matchesQuery && matchesFilter;
+    });
 
     return (
         <div style={{ display: 'flex', minHeight: '100vh' }}>
@@ -144,10 +192,22 @@ export default function CRMPage() {
 
                     {/* Client Database */}
                     <div className="glass-panel" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-                        <div style={{ padding: '1.25rem 1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border-color)' }}>
-                            <h3 style={{ fontSize: '1rem' }}>Client Database</h3>
-                            <input type="text" placeholder="Search clients..." value={clientSearch} onChange={e => setClientSearch(e.target.value)}
-                                style={{ background: 'rgba(15,23,42,0.5)', border: '1px solid var(--border-color)', padding: '0.5rem 1rem', borderRadius: 'var(--radius-sm)', color: 'white', outline: 'none', fontSize: '0.85rem' }} />
+                        <div style={{ padding: '1.25rem 1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', borderBottom: '1px solid var(--border-color)' }}>
+                            <h3 style={{ fontSize: '1rem', margin: 0 }}>Customer Directory ({filteredClients.length})</h3>
+                            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                                <select
+                                    value={clientFilter}
+                                    onChange={e => setClientFilter(e.target.value as 'All' | 'Individual' | 'Company' | 'KYC Pending')}
+                                    style={{ background: 'rgba(15,23,42,0.5)', border: '1px solid var(--border-color)', padding: '0.45rem 0.75rem', borderRadius: 'var(--radius-sm)', color: 'white', outline: 'none', fontSize: '0.82rem' }}
+                                >
+                                    <option value="All">All Customers</option>
+                                    <option value="Individual">Individuals</option>
+                                    <option value="Company">Companies</option>
+                                    <option value="KYC Pending">KYC Pending</option>
+                                </select>
+                                <input type="text" placeholder="Search name, phone, TIN, ID..." value={clientSearch} onChange={e => setClientSearch(e.target.value)}
+                                    style={{ background: 'rgba(15,23,42,0.5)', border: '1px solid var(--border-color)', padding: '0.45rem 0.9rem', borderRadius: 'var(--radius-sm)', color: 'white', outline: 'none', fontSize: '0.82rem' }} />
+                            </div>
                         </div>
                         <div className="gs-desktop-table">
                             <div className="table-responsive"><table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
@@ -176,8 +236,9 @@ export default function CRMPage() {
                                                 <span className={`badge ${client.kyc === 'Verified' ? 'badge-success' : 'badge-warning'}`}>{client.kyc}</span>
                                             </td>
                                             <td style={tdStyle}>
-                                                <div style={{ display: 'flex', gap: '0.5rem', flexDirection: 'column' }}>
+                                                <div style={{ display: 'flex', gap: '0.35rem', flexDirection: 'column' }}>
                                                     <button onClick={() => setSelectedClient(client)} style={{ ...actionBtnStyle, color: 'var(--secondary-accent)' }}>View 360°</button>
+                                                    <button onClick={() => openEditClient(client)} style={actionBtnStyle}>Edit Details</button>
                                                     {client.kyc === 'Pending' && (
                                                         <button onClick={() => setKycModal(client)} style={{ ...actionBtnStyle, color: 'var(--warning)' }}>Verify KYC</button>
                                                     )}
@@ -322,16 +383,25 @@ export default function CRMPage() {
 
             {/* Client 360° Profile Modal */}
             {selectedClient && (() => {
-                const clientDeals = deals.filter(d => d.client.toLowerCase() === selectedClient.name.toLowerCase());
+                const clientDeals = deals.filter(d => d.client.toLowerCase() === selectedClient.name.toLowerCase() || (d.clientId && d.clientId === selectedClient.id));
                 const clientInvoices = invoices.filter(i => i.client.toLowerCase() === selectedClient.name.toLowerCase());
                 const clientROs = repairOrders.filter(r => r.client.toLowerCase() === selectedClient.name.toLowerCase());
                 const clientCompliance = complianceRecords.filter(c => c.client.toLowerCase() === selectedClient.name.toLowerCase());
-                const totalDebt = clientInvoices.filter(i => i.status === 'Overdue' || i.status === 'Pending Finance').reduce((acc, i) => acc + parseFloat(i.amount.replace(/[^0-9.-]+/g, '') || '0'), 0);
-                const totalPaid = clientInvoices.filter(i => i.status === 'Paid').reduce((acc, i) => acc + parseFloat(i.amount.replace(/[^0-9.-]+/g, '') || '0'), 0);
-                const logbookBalance = clientCompliance.reduce((acc, c) => acc + (c.logbookDetails?.balanceLeft || 0), 0);
+                const clientPartsSales = partsSales.filter(s =>
+                    (s.customerId && s.customerId === selectedClient.id) ||
+                    (s.customerName && s.customerName.toLowerCase() === selectedClient.name.toLowerCase())
+                );
+                const clientReturns = stockReturns.filter(r =>
+                    (r.clientId && r.clientId === selectedClient.id) ||
+                    r.client.toLowerCase() === selectedClient.name.toLowerCase()
+                );
+                const totalDebt = clientInvoices.filter(i => i.status === 'Overdue' || i.status === 'Pending Finance').reduce((acc, i) => acc + parseToLocal(i.amount), 0);
+                const totalPaid = clientInvoices.filter(i => i.status === 'Paid').reduce((acc, i) => acc + parseToLocal(i.amount), 0)
+                    + clientPartsSales.filter(s => s.paymentMethod !== 'Credit').reduce((acc, s) => acc + (s.total || 0), 0);
+                const totalRefunded = clientReturns.filter(r => r.status !== 'Rejected').reduce((acc, r) => acc + (r.amount || 0), 0);
                 return (
                 <div style={{ position: 'fixed', inset: 0, background: 'rgba(2,6,23,0.9)', backdropFilter: 'blur(8px)', display: 'flex', alignItems: 'flex-start', justifyContent: 'center', zIndex: 2000, padding: '2rem', overflowY: 'auto' }}>
-                    <div className="glass-panel" style={{ width: '900px', padding: '2.5rem', display: 'flex', flexDirection: 'column', gap: '2rem' }}>
+                    <div className="glass-panel" style={{ width: '920px', padding: '2.5rem', display: 'flex', flexDirection: 'column', gap: '2rem' }}>
 
                         {/* Header */}
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border-color)', paddingBottom: '1.25rem' }}>
@@ -371,7 +441,7 @@ export default function CRMPage() {
 
                         {/* Financial Snapshot KPIs */}
                         <div className="kpi-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '1rem' }}>
-                            {[{ label: 'Lifetime Value', val: formatCurrency(selectedClient.tv), color: 'var(--primary)' }, { label: 'Total Paid', val: formatCurrency(totalPaid), color: 'var(--success)' }, { label: 'Outstanding Debt', val: formatCurrency(totalDebt), color: totalDebt > 0 ? 'var(--danger)' : 'var(--success)' }, { label: 'Logbook Balance', val: formatCurrency(logbookBalance), color: logbookBalance > 0 ? 'var(--warning)' : 'var(--success)' }].map(k => (
+                            {[{ label: 'Lifetime Value', val: formatCurrency(selectedClient.tv), color: 'var(--primary)' }, { label: 'Total Paid', val: formatCurrency(totalPaid), color: 'var(--success)' }, { label: 'Outstanding Debt', val: formatCurrency(totalDebt), color: totalDebt > 0 ? 'var(--danger)' : 'var(--success)' }, { label: 'Stock Returns / Credits', val: formatCurrency(totalRefunded), color: totalRefunded > 0 ? 'var(--warning)' : 'var(--text-muted)' }].map(k => (
                                 <div key={k.label} style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border-color)', borderRadius: 'var(--radius-sm)', padding: '1rem' }}>
                                     <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginBottom: '0.4rem' }}>{k.label}</p>
                                     <h3 style={{ fontSize: '1.2rem', color: k.color, margin: 0 }}>{k.val}</h3>
@@ -454,10 +524,52 @@ export default function CRMPage() {
                                     </div>
                                 )) : <p style={{ color: 'var(--text-muted)', fontSize: '0.82rem' }}>No compliance records found.</p>}
                             </div>
+
+                            {/* Spare Parts POS Purchases */}
+                            <div style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border-color)', borderRadius: 'var(--radius-md)', padding: '1.25rem' }}>
+                                <h4 style={{ fontSize: '0.85rem', color: 'var(--secondary-accent)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '1rem' }}>Spare Parts Purchases ({clientPartsSales.length})</h4>
+                                {clientPartsSales.length > 0 ? clientPartsSales.map(s => (
+                                    <div key={s.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)', paddingBottom: '0.75rem', marginBottom: '0.75rem' }}>
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                            <div>
+                                                <p style={{ fontWeight: 600, fontSize: '0.88rem' }}>{s.saleNumber}</p>
+                                                <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{s.date} · {s.items?.length || 0} item(s) · {s.paymentMethod}</p>
+                                            </div>
+                                            <div style={{ textAlign: 'right' }}>
+                                                <p style={{ fontWeight: 700, fontSize: '0.88rem' }}>{formatCurrency(s.total)}</p>
+                                                <span className={`badge ${s.paymentMethod === 'Credit' ? 'badge-warning' : 'badge-success'}`} style={{ fontSize: '0.6rem' }}>
+                                                    {s.paymentMethod === 'Credit' ? 'Unpaid' : 'Paid'}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                )) : <p style={{ color: 'var(--text-muted)', fontSize: '0.82rem' }}>No spare parts purchases recorded.</p>}
+                            </div>
+
+                            {/* Stock Returns & Refunds */}
+                            <div style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border-color)', borderRadius: 'var(--radius-md)', padding: '1.25rem' }}>
+                                <h4 style={{ fontSize: '0.85rem', color: 'var(--secondary-accent)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: '1rem' }}>Stock Returns &amp; Refunds ({clientReturns.length})</h4>
+                                {clientReturns.length > 0 ? clientReturns.map(r => (
+                                    <div key={r.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)', paddingBottom: '0.75rem', marginBottom: '0.75rem' }}>
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                            <div>
+                                                <p style={{ fontWeight: 600, fontSize: '0.88rem' }}>{r.partName || r.type} (x{r.quantity || 1})</p>
+                                                <p style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{r.date} · {r.reason} · {r.paymentStatus}</p>
+                                            </div>
+                                            <div style={{ textAlign: 'right' }}>
+                                                <p style={{ fontWeight: 700, fontSize: '0.88rem', color: r.paymentStatus === 'Paid' ? 'var(--danger)' : 'inherit' }}>{formatCurrency(r.amount)}</p>
+                                                <span className={`badge ${r.status === 'Refunded' || r.status === 'Approved' ? 'badge-success' : r.status === 'Rejected' ? 'badge-danger' : 'badge-warning'}`} style={{ fontSize: '0.6rem' }}>{r.status}</span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                )) : <p style={{ color: 'var(--text-muted)', fontSize: '0.82rem' }}>No stock returns recorded.</p>}
+                            </div>
                         </div>
 
                         {/* Footer Actions */}
-                        <div style={{ display: 'flex', gap: '0.75rem', paddingTop: '1rem', borderTop: '1px solid var(--border-color)' }}>
+                        <div style={{ display: 'flex', gap: '0.75rem', paddingTop: '1rem', borderTop: '1px solid var(--border-color)', flexWrap: 'wrap' }}>
+                            <button className="btn-outline" onClick={() => openEditClient(selectedClient)}>Edit Details</button>
+                            <button className="btn-outline" onClick={() => router.push('/sales?tab=sell_return')}>Log Stock Return</button>
                             {selectedClient.kyc === 'Pending' && (
                                 <button className="btn-primary" onClick={() => { setSelectedClient(null); setKycModal(selectedClient); }}>Verify KYC</button>
                             )}
@@ -468,12 +580,53 @@ export default function CRMPage() {
                             }}>
                                 Copy Portal Link
                             </button>
-                            <button className="btn-outline" onClick={() => setSelectedClient(null)}>Close</button>
+                            <button className="btn-outline" style={{ marginLeft: 'auto' }} onClick={() => setSelectedClient(null)}>Close</button>
                         </div>
                     </div>
                 </div>
                 );
             })()}
+
+            {/* Edit Customer Modal */}
+            {editingClient && (
+                <Modal title={`Edit Customer — ${editingClient.name}`} onClose={() => setEditingClient(null)}>
+                    <form onSubmit={handleSaveEditClient} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                        <div>
+                            <label style={labelStyle}>Customer Type</label>
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                                {(['Individual', 'Company'] as const).map(type => (
+                                    <button key={type} type="button"
+                                        onClick={() => setEditClientForm({ ...editClientForm, clientType: type })}
+                                        style={{ padding: '0.65rem', borderRadius: 'var(--radius-sm)', border: `2px solid ${editClientForm.clientType === type ? 'var(--primary)' : 'var(--border-color)'}`, background: editClientForm.clientType === type ? 'rgba(99,102,241,0.15)' : 'rgba(15,23,42,0.4)', color: editClientForm.clientType === type ? 'var(--primary)' : 'var(--text-muted)', fontWeight: 600, cursor: 'pointer', fontSize: '0.88rem' }}>
+                                        {type}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+                        <LabeledInput label="Name *" value={editClientForm.name} onChange={v => setEditClientForm({ ...editClientForm, name: v })} required />
+                        <FormRow>
+                            <LabeledInput label="Phone *" value={editClientForm.phone} onChange={v => setEditClientForm({ ...editClientForm, phone: v })} required />
+                            <LabeledInput label="Email" type="email" value={editClientForm.email} onChange={v => setEditClientForm({ ...editClientForm, email: v })} />
+                        </FormRow>
+                        <LabeledInput label="Physical Address" value={editClientForm.address} onChange={v => setEditClientForm({ ...editClientForm, address: v })} />
+                        {editClientForm.clientType === 'Individual' ? (
+                            <FormRow>
+                                <LabeledInput label="ID / Passport No" value={editClientForm.idPassport} onChange={v => setEditClientForm({ ...editClientForm, idPassport: v })} />
+                                <LabeledInput label="TIN Number" value={editClientForm.tinNo} onChange={v => setEditClientForm({ ...editClientForm, tinNo: v })} />
+                            </FormRow>
+                        ) : (
+                            <FormRow>
+                                <LabeledInput label="Registration No" value={editClientForm.regNo} onChange={v => setEditClientForm({ ...editClientForm, regNo: v })} />
+                                <LabeledInput label="Company TIN" value={editClientForm.tinNo} onChange={v => setEditClientForm({ ...editClientForm, tinNo: v })} />
+                            </FormRow>
+                        )}
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', marginTop: '0.25rem' }}>
+                            <button type="button" className="btn-outline" onClick={() => setEditingClient(null)}>Cancel</button>
+                            <button type="submit" className="btn-primary">Save Changes</button>
+                        </div>
+                    </form>
+                </Modal>
+            )}
 
             {/* Lead Notes Modal */}
             {selectedLead && (

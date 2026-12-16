@@ -246,6 +246,39 @@ export interface PartsSale {
     createdBy: string;
 }
 
+export type StockReturnReason =
+    | 'Does Not Fit'
+    | 'Wrong Match'
+    | 'Too Expensive'
+    | 'Defective / Damaged'
+    | 'Cancelled / Changed Mind'
+    | 'Other';
+
+export interface StockReturn {
+    id: string;
+    date: string;
+    saleDate?: string;
+    agreedReturnDays: number;
+    type: 'Parts POS Return' | 'Vehicle Sale Return';
+    reference: string;
+    clientId?: string;
+    client: string;
+    partId?: string;
+    partName?: string;
+    quantity: number;
+    reason: StockReturnReason | string;
+    reasonNotes?: string;
+    paymentStatus: 'Paid' | 'Unpaid';
+    refundMethod?: 'Cash' | 'Mobile Money' | 'Bank Transfer' | 'Store Credit' | 'Invoice Void (Unpaid)';
+    amount: number;
+    restockItem: boolean;
+    restocked?: boolean;
+    refunded?: boolean;
+    status: 'Pending' | 'Approved' | 'Refunded' | 'Rejected';
+    createdBy: string;
+    branch?: Branch;
+}
+
 export interface LedgerEntry {
     id: string;
     date: string;
@@ -646,6 +679,9 @@ interface DataContextType {
     shipments: Shipment[];
     partsInventory: PartItem[];
     partsSales: PartsSale[];
+    stockReturns: StockReturn[];
+    returnPolicyDays: number;
+    setReturnPolicyDays: (days: number) => void;
     ledgerEntries: LedgerEntry[];
     toasts: ToastMessage[];
     workShifts: WorkShift[];
@@ -735,6 +771,8 @@ interface DataContextType {
     adjustPartStock: (id: string, delta: number, reason: string) => Promise<void>;
     addPartsSale: (sale: Omit<PartsSale, 'id'>, items: PartsSaleItem[]) => Promise<void>;
     receivePO: (poId: string) => Promise<void>;
+    addStockReturn: (ret: Omit<StockReturn, 'id' | 'date'>) => Promise<{ ok: boolean; error?: string; returnRecord?: StockReturn }>;
+    processStockReturn: (id: string, decision: 'Approve' | 'Refund' | 'Reject', refundMethod?: StockReturn['refundMethod']) => Promise<void>;
 
     // Trade-In Operations
     appraiseTradeIn: (dealId: string, tradeInDetails: NonNullable<Deal['tradeIn']>) => Promise<void>;
@@ -937,6 +975,30 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     const [supplierTransactions, setSupplierTransactions] = useState<SupplierTransaction[]>(() => loadLS('dms_supplier_transactions', []));
     const [partsPurchaseOrders, setPartsPurchaseOrders] = useState<PartsPurchaseOrder[]>(() => loadLS('dms_parts_purchase_orders', []));
     const [partsSales, setPartsSales] = useState<PartsSale[]>(() => loadLS('dms_parts_sales', []));
+    const [returnPolicyDays, setReturnPolicyDaysState] = useState<number>(() => {
+        try {
+            const saved = localStorage.getItem('dms_return_policy_days');
+            const parsed = saved ? parseInt(saved, 10) : 7;
+            return !isNaN(parsed) && parsed > 0 ? parsed : 7;
+        } catch {
+            return 7;
+        }
+    });
+    const setReturnPolicyDays = (days: number) => {
+        const clean = Math.max(1, Math.min(365, Math.floor(days || 7)));
+        setReturnPolicyDaysState(clean);
+        try { localStorage.setItem('dms_return_policy_days', String(clean)); } catch {}
+    };
+    const [stockReturns, setStockReturns] = useState<StockReturn[]>(() => {
+        const raw = loadLS<StockReturn>('dms_sell_returns', []);
+        return raw.map((r): StockReturn => ({
+            ...r,
+            agreedReturnDays: r.agreedReturnDays || 7,
+            quantity: r.quantity || 1,
+            paymentStatus: r.paymentStatus || 'Paid',
+            restockItem: r.restockItem !== undefined ? r.restockItem : r.type === 'Parts POS Return',
+        }));
+    });
     const [toasts, setToasts] = useState<ToastMessage[]>([]);
     const [workShifts, setWorkShifts] = useState<WorkShift[]>([]);
     const [activeShift, setActiveShift] = useState<WorkShift | null>(null);
@@ -2099,6 +2161,137 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         showToast('PO received — stock updated.', 'success');
     };
 
+    const addStockReturn = async (ret: Omit<StockReturn, 'id' | 'date'>): Promise<{ ok: boolean; error?: string; returnRecord?: StockReturn }> => {
+        const agreedDays = ret.agreedReturnDays || returnPolicyDays;
+        if (ret.saleDate) {
+            const parsedSale = new Date(ret.saleDate);
+            if (!isNaN(parsedSale.getTime())) {
+                const daysElapsed = Math.max(0, Math.floor((Date.now() - parsedSale.getTime()) / 86400000));
+                if (daysElapsed > agreedDays) {
+                    const msg = `Return window expired (${daysElapsed} days elapsed; agreed limit is ${agreedDays} days).`;
+                    showToast(msg, 'danger');
+                    return { ok: false, error: msg };
+                }
+            }
+        }
+
+        const newReturn: StockReturn = {
+            ...ret,
+            agreedReturnDays: agreedDays,
+            id: `RET-${String(Date.now()).slice(-4)}`,
+            date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+            restocked: false,
+            refunded: false,
+        };
+
+        const updated = [newReturn, ...stockReturns];
+        setStockReturns(updated);
+        save('dms_sell_returns', updated);
+        showToast(`Return ${newReturn.id} recorded`, 'success');
+        return { ok: true, returnRecord: newReturn };
+    };
+
+    const processStockReturn = async (
+        id: string,
+        decision: 'Approve' | 'Refund' | 'Reject',
+        refundMethod?: StockReturn['refundMethod']
+    ) => {
+        const ret = stockReturns.find(r => r.id === id);
+        if (!ret) return;
+
+        if (decision === 'Reject') {
+            const updated = stockReturns.map(r => r.id === id ? { ...r, status: 'Rejected' as const } : r);
+            setStockReturns(updated);
+            save('dms_sell_returns', updated);
+            showToast(`Return ${id} rejected`, 'warning');
+            return;
+        }
+
+        let didRestock = !!ret.restocked;
+        if (ret.restockItem && !ret.restocked && ret.partId) {
+            await updatePartStock(ret.partId, ret.quantity || 1);
+            didRestock = true;
+        }
+
+        let didRefund = !!ret.refunded;
+        const finalMethod = refundMethod || ret.refundMethod || (ret.paymentStatus === 'Paid' ? 'Cash' : 'Invoice Void (Unpaid)');
+
+        if (decision === 'Refund' && !ret.refunded && ret.amount > 0) {
+            const branchVal = (ret.branch || user?.branch || 'Kampala Main') as Branch;
+            if (ret.paymentStatus === 'Paid') {
+                const isCredit = finalMethod === 'Store Credit';
+                await addJournalEntry([
+                    {
+                        accountId: '4210',
+                        accountName: 'Sales Returns & Allowances',
+                        type: 'Revenue',
+                        amount: ret.amount,
+                        entryType: 'Debit',
+                        description: `Customer Refund ${ret.id} (${ret.client}) — ${ret.reason}`,
+                        referenceId: ret.reference,
+                        branch: branchVal
+                    },
+                    {
+                        accountId: isCredit ? '2100' : '1000',
+                        accountName: isCredit ? 'Customer Deposits & Credits' : `Cash & Bank (${finalMethod})`,
+                        type: isCredit ? 'Liability' : 'Asset',
+                        amount: ret.amount,
+                        entryType: 'Credit',
+                        description: `Refund Payout ${ret.id} (${finalMethod})`,
+                        referenceId: ret.reference,
+                        branch: branchVal
+                    }
+                ]);
+            } else {
+                await addJournalEntry([
+                    {
+                        accountId: '4210',
+                        accountName: 'Sales Returns & Allowances',
+                        type: 'Revenue',
+                        amount: ret.amount,
+                        entryType: 'Debit',
+                        description: `Unpaid Return Credit Note ${ret.id} (${ret.client}) — ${ret.reason}`,
+                        referenceId: ret.reference,
+                        branch: branchVal
+                    },
+                    {
+                        accountId: '1200',
+                        accountName: 'Accounts Receivable',
+                        type: 'Asset',
+                        amount: ret.amount,
+                        entryType: 'Credit',
+                        description: `Receivable Reversal ${ret.id} (${ret.reference})`,
+                        referenceId: ret.reference,
+                        branch: branchVal
+                    }
+                ]);
+            }
+            didRefund = true;
+        }
+
+        const nextStatus: StockReturn['status'] = decision === 'Refund' ? 'Refunded' : 'Approved';
+        const updated = stockReturns.map(r => r.id === id ? {
+            ...r,
+            status: nextStatus,
+            restocked: didRestock,
+            refunded: didRefund,
+            refundMethod: finalMethod
+        } : r);
+        setStockReturns(updated);
+        save('dms_sell_returns', updated);
+
+        if (decision === 'Refund') {
+            showToast(
+                ret.paymentStatus === 'Paid'
+                    ? `Return ${id} refunded via ${finalMethod}${didRestock ? ' & stock restored' : ''}`
+                    : `Credit note issued for unpaid return ${id}${didRestock ? ' & stock restored' : ''}`,
+                'success'
+            );
+        } else {
+            showToast(`Return ${id} approved${didRestock ? ' & stock restored' : ''}`, 'success');
+        }
+    };
+
     const addPartToRO = async (roNum: string, partId: string, quantity: number) => {
         const part = partsInventory.find(p => p.id === partId);
         if (!part) { showToast('Part not found.', 'danger'); return; }
@@ -2994,7 +3187,8 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
             addSupplier, editSupplier, deleteSupplier,
             addSupplierTransaction, deleteSupplierTransaction, recordSupplierPayment,
             createPartsPurchaseOrder, updatePartsPurchaseOrderStatus, deletePartsPurchaseOrder,
-            addPartItem, addBulkPartItems, editPartItem, deletePartItem, adjustPartStock, addPartsSale, receivePO
+            addPartItem, addBulkPartItems, editPartItem, deletePartItem, adjustPartStock, addPartsSale, receivePO,
+            stockReturns, returnPolicyDays, setReturnPolicyDays, addStockReturn, processStockReturn
         }}>
             {children}
 
