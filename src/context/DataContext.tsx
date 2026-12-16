@@ -1026,8 +1026,13 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     };
 
     const fetchApi = async (url: string, options?: RequestInit) => {
-        const sessionRes = await supabase.auth.getSession();
-        const token = sessionRes.data.session?.access_token;
+        let token: string | undefined;
+        try {
+            const sessionRes = await supabase.auth.getSession();
+            token = sessionRes?.data?.session?.access_token;
+        } catch {
+            // Ignore session lookup errors and fall back to unauthenticated/local behavior
+        }
         const headers = new Headers(options?.headers);
         if (token) {
             headers.set('Authorization', `Bearer ${token}`);

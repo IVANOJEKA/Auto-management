@@ -193,7 +193,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             if (error || !profile) {
                 try {
                     const sessionRes = await supabase.auth.getSession();
-                    const token = sessionRes.data.session?.access_token;
+                    const token = sessionRes?.data?.session?.access_token;
                     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
                     if (token) {
                         headers['Authorization'] = `Bearer ${token}`;
@@ -276,7 +276,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     // Suppress unhandled rejection on the timeout branch
                     timeoutPromise.catch(() => {});
 
-                    const { data: { session } } = await Promise.race([sessionPromise, timeoutPromise]) as Awaited<typeof sessionPromise>;
+                    const sessionRes = await Promise.race([sessionPromise, timeoutPromise]) as Awaited<typeof sessionPromise> | undefined;
+                    const session = sessionRes?.data?.session;
                     if (timeoutHandle) clearTimeout(timeoutHandle);
 
                     if (session?.user) {
