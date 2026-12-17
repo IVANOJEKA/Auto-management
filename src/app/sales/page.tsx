@@ -1624,7 +1624,7 @@ function SellDeskContent() {
                                                     <td style={tdStyle}>
                                                         <div style={{ fontSize: '0.84rem', fontWeight: 500 }}>{ret.partName || ret.type}</div>
                                                         <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                                                            Qty: {ret.quantity || 1} {ret.restocked ? '• Restocked' : ret.restockItem ? '• Restock on approval' : '• Non-restockable'}
+                                                            Qty: {ret.quantity || 1} {ret.restocked ? '• Restocked to inventory' : ret.restockItem ? '• Pending restock' : '• Non-restockable'}
                                                         </div>
                                                     </td>
                                                     <td style={tdStyle}>
@@ -2464,7 +2464,7 @@ function SellDeskContent() {
                                         checked={returnForm.restockItem}
                                         onChange={e => setReturnForm({ ...returnForm, restockItem: e.target.checked })}
                                     />
-                                    <span>Restock returned item back into parts inventory upon approval</span>
+                                    <span>Automatically add returned item back to inventory stock</span>
                                 </label>
                             )}
 

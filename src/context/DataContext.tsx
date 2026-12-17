@@ -2180,19 +2180,39 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
             }
         }
 
+        const matchedPart = ret.partId
+            ? partsInventory.find(p => p.id === ret.partId)
+            : ret.partName
+                ? partsInventory.find(p => p.name.toLowerCase() === ret.partName!.toLowerCase() || p.partNumber.toLowerCase() === ret.partName!.toLowerCase())
+                : undefined;
+
+        const qty = Math.max(1, ret.quantity || 1);
+        const shouldRestockNow = !!ret.restockItem && !!matchedPart;
+        if (shouldRestockNow && matchedPart) {
+            await updatePartStock(matchedPart.id, qty);
+        }
+
         const newReturn: StockReturn = {
             ...ret,
+            partId: matchedPart?.id || ret.partId,
+            partName: matchedPart?.name || ret.partName,
+            quantity: qty,
             agreedReturnDays: agreedDays,
             id: `RET-${String(Date.now()).slice(-4)}`,
             date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
-            restocked: false,
+            restocked: shouldRestockNow,
             refunded: false,
         };
 
         const updated = [newReturn, ...stockReturns];
         setStockReturns(updated);
         save('dms_sell_returns', updated);
-        showToast(`Return ${newReturn.id} recorded`, 'success');
+        showToast(
+            shouldRestockNow && matchedPart
+                ? `Return ${newReturn.id} recorded & +${qty} added back to ${matchedPart.name} stock`
+                : `Return ${newReturn.id} recorded`,
+            'success'
+        );
         return { ok: true, returnRecord: newReturn };
     };
 
@@ -2204,17 +2224,26 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         const ret = stockReturns.find(r => r.id === id);
         if (!ret) return;
 
+        const matchedPart = ret.partId
+            ? partsInventory.find(p => p.id === ret.partId)
+            : ret.partName
+                ? partsInventory.find(p => p.name.toLowerCase() === ret.partName!.toLowerCase() || p.partNumber.toLowerCase() === ret.partName!.toLowerCase())
+                : undefined;
+
         if (decision === 'Reject') {
-            const updated = stockReturns.map(r => r.id === id ? { ...r, status: 'Rejected' as const } : r);
+            if (ret.restocked && matchedPart) {
+                await updatePartStock(matchedPart.id, -(ret.quantity || 1));
+            }
+            const updated = stockReturns.map(r => r.id === id ? { ...r, status: 'Rejected' as const, restocked: false } : r);
             setStockReturns(updated);
             save('dms_sell_returns', updated);
-            showToast(`Return ${id} rejected`, 'warning');
+            showToast(`Return ${id} rejected${ret.restocked && matchedPart ? ' — stock reversed' : ''}`, 'warning');
             return;
         }
 
         let didRestock = !!ret.restocked;
-        if (ret.restockItem && !ret.restocked && ret.partId) {
-            await updatePartStock(ret.partId, ret.quantity || 1);
+        if (ret.restockItem && !ret.restocked && matchedPart) {
+            await updatePartStock(matchedPart.id, ret.quantity || 1);
             didRestock = true;
         }
 
